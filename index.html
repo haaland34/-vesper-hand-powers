@@ -1,252 +1,128 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>VESPER Hand Powers</title>
+<title>VESPER Suit-Up</title>
 <style>
 *{box-sizing:border-box;margin:0}
 body{background:#0b0614;color:#f0ffe9;font:16px system-ui,sans-serif;height:100vh;height:100dvh;display:flex;flex-direction:column;gap:8px;padding:10px}
-#stage{flex:1;min-height:0;border:2px solid #4b2d7a;position:relative;overflow:hidden;border-radius:12px;background:#120922}
-canvas{width:100%;height:100%;object-fit:contain;display:block}
-#help{position:absolute;inset:0;display:none;flex-direction:column;justify-content:center;gap:10px;padding:18px;background:rgba(11,6,20,.92);color:#f0ffe9;font-size:14px;line-height:1.45;overflow-y:auto}
-#help.show{display:flex}
-#help h3{color:#ff5c8a;font-size:16px}
-#help ul{padding-left:18px;display:flex;flex-direction:column;gap:6px;color:#d6c9ef}
-#help code{background:#23143d;padding:2px 5px;border-radius:4px;color:#7dff3a}
+#stage{flex:1;min-height:0;border:2px solid #4b2d7a}
+canvas{width:100%;height:100%;object-fit:contain}
 #status{text-align:center;color:#7dff3a;font-weight:700;min-height:1.4em}
 .row{display:flex;gap:8px}
-button{flex:1;padding:16px;border-radius:40px;border:2px solid #7dff3a;background:#1a0f2e;color:#f0ffe9;font-weight:700;font-size:16px;box-shadow:0 0 14px #7dff3a;cursor:pointer}
-button:disabled{opacity:.55;cursor:default}
-p{font-size:13px;text-align:center;color:#b3a3d1}
+button{flex:1;padding:16px;border-radius:40px;border:2px solid #7dff3a;background:#1a0f2e;color:#f0ffe9;font-weight:700;font-size:16px;box-shadow:0 0 14px #7dff3a}
 </style></head><body>
-<div id="status">VESPER is offline</div>
-<div id="stage">
-  <canvas id="c" width="640" height="480"></canvas>
-  <div id="help">
-    <h3 id="helpTitle">Camera access blocked</h3>
-    <ul id="helpList"></ul>
-  </div>
-</div>
-<p>Open palm: fire. Fist: lightning. One finger: laser. Two fingers: ice.</p>
-<div class="row"><button id="go">Start camera</button><button id="flip">Flip camera</button></div>
+<div id="status">Stand back so the camera sees your body</div>
+<div id="stage"><canvas id="c" width="640" height="480"></canvas></div>
+<div class="row"><button id="go">Start</button><button id="again">Replay</button><button id="flip">Flip</button></div>
 <script type="module">
 const $=id=>document.getElementById(id),c=$('c'),x=c.getContext('2d'),v=document.createElement('video');
 v.muted=true;v.playsInline=true;
+let pose,hand,au,facing='user',running=false,t0=0,stage='',seen=-1,body=null,hands=[],charge=[0,0],flash=0;
+const status=s=>$('status').textContent=s;
+const say=s=>{try{speechSynthesis.cancel();speechSynthesis.speak(new SpeechSynthesisUtterance(s))}catch(e){}};
+function tone(a,b,len){if(!au)return;const o=au.createOscillator(),g=au.createGain();o.type='sawtooth';o.frequency.setValueAtTime(a,au.currentTime);o.frequency.exponentialRampToValueAtTime(b,au.currentTime+len);g.gain.setValueAtTime(.12,au.currentTime);g.gain.exponentialRampToValueAtTime(.001,au.currentTime+len);o.connect(g).connect(au.destination);o.start();o.stop(au.currentTime+len)}
 
-let ai,facing='user',running=false,switching=false,lastSpoken='',parts=[],seen=-1,hands=[];
-let pendingGesture='',pendingFrames=0;
-const MAX_PARTS=260;
-
-const status=t=>$('status').textContent=t;
-const showHelp=(title,items)=>{
-  $('helpTitle').textContent=title;
-  $('helpList').innerHTML=items.map(i=>`<li>${i}</li>`).join('');
-  $('help').classList.add('show');
-};
-const hideHelp=()=>$('help').classList.remove('show');
-
-const say=t=>{
-  try{
-    if(!('speechSynthesis'in window))return;
-    speechSynthesis.cancel();
-    const u=new SpeechSynthesisUtterance(t);
-    u.rate=1.05;
-    speechSynthesis.speak(u);
-  }catch{}
-};
-
-async function loadAI(){
-  const V='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
-  const {FilesetResolver,HandLandmarker}=await import(V+'/vision_bundle.mjs');
-  const files=await FilesetResolver.forVisionTasks(V+'/wasm');
-  const base={modelAssetPath:'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task'};
-  try{
-    return await HandLandmarker.createFromOptions(files,{baseOptions:{...base,delegate:'GPU'},runningMode:'VIDEO',numHands:2});
-  }catch{
-    return HandLandmarker.createFromOptions(files,{baseOptions:{...base,delegate:'CPU'},runningMode:'VIDEO',numHands:2});
-  }
+async function load(){
+  const V='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14',M='https://storage.googleapis.com/mediapipe-models/';
+  const L=await import(V+'/vision_bundle.mjs'),f=await L.FilesetResolver.forVisionTasks(V+'/wasm');
+  pose=await L.PoseLandmarker.createFromOptions(f,{baseOptions:{modelAssetPath:M+'pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task'},runningMode:'VIDEO'});
+  hand=await L.HandLandmarker.createFromOptions(f,{baseOptions:{modelAssetPath:M+'hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task'},runningMode:'VIDEO',numHands:2});
 }
-
 async function camera(){
-  if(!navigator.mediaDevices?.getUserMedia){
-    throw Object.assign(new Error('Camera API unavailable'),{name:'InsecureContext'});
-  }
   v.srcObject?.getTracks().forEach(t=>t.stop());
-  const constraints={
-    video:{
-      facingMode:{ideal:facing},
-      width:{ideal:640},
-      height:{ideal:480}
-    }
-  };
-  v.srcObject=await navigator.mediaDevices.getUserMedia(constraints);
-  await v.play();
-  if(v.videoWidth&&v.videoHeight){c.width=v.videoWidth;c.height=v.videoHeight}
+  v.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:facing,width:640,height:480}});
+  await v.play();c.width=v.videoWidth;c.height=v.videoHeight;
 }
-
-function explainCameraError(e){
-  const isLocalFile=location.protocol==='file:'||location.protocol==='content:';
-  const isInsecure=!window.isSecureContext;
-  if(isLocalFile||isInsecure||e.name==='InsecureContext'){
-    status('Open over HTTPS or localhost');
-    showHelp('Camera blocked on local file',[
-      `You opened this page via <code>${location.protocol}</code>. Mobile browsers block camera access for files opened directly from Downloads or file viewers.`,
-      'Host this file on an <b>HTTPS</b> link (like GitHub Pages, Netlify, or Vercel) or run a local server on <code>http://localhost</code>.',
-      'Open the link directly in <b>Chrome</b> or <b>Safari</b> rather than inside an in-app preview.'
-    ]);
-    return;
-  }
-  if(e.name==='NotAllowedError'||e.name==='PermissionDeniedError'){
-    status('Camera permission denied');
-    showHelp('How to allow camera access',[
-      '<b>Android Chrome:</b> Tap the lock/tune icon next to the address bar → <b>Permissions</b> → set <b>Camera</b> to <b>Allow</b>.',
-      '<b>iPhone / iPad Safari:</b> Tap <b>aA</b> or the settings icon in the address bar → <b>Website Settings</b> → set <b>Camera</b> to <b>Allow</b>.',
-      '<b>Phone Settings:</b> Check <b>Settings → Apps → Your Browser → Permissions → Camera</b> and make sure it is enabled, then tap <b>Start camera</b> again.'
-    ]);
-    return;
-  }
-  status('Could not start: '+(e.message||e.name));
-  showHelp('Camera error',[
-    `Error: <code>${e.name||'Unknown'}: ${e.message||''}</code>`,
-    'Close any other app currently using the camera and tap <b>Start camera</b> again.'
-  ]);
-}
-
 $('go').onclick=async()=>{
-  hideHelp();
-  say('Initialising');
-  $('go').disabled=true;
-  try{
-    // Request camera immediately inside the tap gesture so mobile browsers do not expire permission
-    status('Asking for the camera');
-    const camPromise=camera();
-    const aiPromise=ai?Promise.resolve(ai):loadAI();
-    await camPromise;
-    if(!running){running=true;loop()}
-    if(!ai){
-      status('Loading the AI brain');
-      ai=await aiPromise;
-    }
-    status('Show me your hand');
-    $('go').textContent='Camera on';
-  }catch(e){
-    explainCameraError(e);
-    $('go').disabled=false;
-  }
+  au??=new AudioContext();say('Initialising');$('go').disabled=true;
+  try{status('Loading AI, please wait');if(!hand)await load();await camera();t0=0;status('Step into view');if(!running){running=true;loop()}}
+  catch(e){status('Could not start: '+e.message);$('go').disabled=false}
 };
+$('again').onclick=()=>{t0=0;stage=''};
+$('flip').onclick=async()=>{facing=facing=='user'?'environment':'user';if(running)try{await camera()}catch(e){status('Could not switch camera')}};
 
-$('flip').onclick=async()=>{
-  if(switching)return;
-  switching=true;
-  const prev=facing;
-  facing=facing==='user'?'environment':'user';
-  if(running){
-    try{await camera();hideHelp();status('Show me your hand')}
-    catch{facing=prev;status('Could not switch camera')}
-  }
-  switching=false;
-};
-
+const map=q=>({x:(facing=='user'?1-q.x:q.x)*c.width,y:q.y*c.height,v:q.visibility??1});
 const d=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+const mix=(a,b,k)=>({x:a.x+(b.x-a.x)*k,y:a.y+(b.y-a.y)*k});
+function line(pts,col,w){x.strokeStyle=col;x.lineWidth=w;x.beginPath();pts.forEach((p,i)=>i?x.lineTo(p.x,p.y):x.moveTo(p.x,p.y));x.stroke()}
+function poly(pts,k,i){
+  const e=Math.min(1,Math.max(0,k*2.2-i*.1)),off=(1-e)*c.width,side=i%2?1:-1;
+  if(!e)return;
+  x.beginPath();pts.forEach((p,n)=>n?x.lineTo(p.x+off*side,p.y):x.moveTo(p.x+off*side,p.y));x.closePath();
+  x.fillStyle=i%3?'rgba(48,30,90,.88)':'rgba(30,110,60,.88)';x.fill();x.strokeStyle='#7dff3a';x.lineWidth=2;x.stroke();
+}
+function limb(a,b,w,k,i){if(a.v<.5||b.v<.5)return;const l=d(a,b)||1,nx=-(b.y-a.y)/l*w,ny=(b.x-a.x)/l*w,s=mix(a,b,.08),e=mix(a,b,.9);
+  poly([{x:s.x+nx,y:s.y+ny},{x:e.x+nx*.7,y:e.y+ny*.7},{x:e.x-nx*.7,y:e.y-ny*.7},{x:s.x-nx,y:s.y-ny}],k,i)}
+function suit(P,k){
+  const s=d(P[11],P[12]),w=s*.18,[L,R,HL,HR]=[P[11],P[12],P[23],P[24]];
+  poly([L,R,mix(R,HR,.9),mix(L,HL,.9)],k,0);
+  [[11,13],[12,14],[13,15],[14,16],[23,25],[24,26],[25,27],[26,28]].forEach(([a,b],i)=>limb(P[a],P[b],w,k,i+1));
+  const n=P[0],r=Math.max(d(P[7],P[8])*.75,s*.22);
+  poly([[-.7,-1.3],[.7,-1.3],[1.05,-.2],[.6,1],[-.6,1],[-1.05,-.2]].map(([a,b])=>({x:n.x+a*r,y:n.y+b*r})),k,9);
+  if(k>.9){x.shadowColor='#7dff3a';x.shadowBlur=20;
+    [-1,1].forEach(q=>line([{x:n.x+q*r*.2,y:n.y-r*.2},{x:n.x+q*r*.7,y:n.y-r*.35}],'#eaffdc',5));
+    const core=mix(mix(L,R,.5),mix(HL,HR,.5),.25);x.fillStyle='#eaffdc';x.beginPath();x.arc(core.x,core.y,s*.09,0,7);x.fill();x.shadowBlur=0}
+}
+function zap(a,b,j){const pts=[a];for(let i=1;i<7;i++){const p=mix(a,b,i/7);pts.push({x:p.x+(Math.random()-.5)*j,y:p.y+(Math.random()-.5)*j})}pts.push(b);line(pts,'#b98cff',4);line(pts,'#fff',1)}
+function electricity(P){const s=d(P[11],P[12]);[[0,11],[11,13],[13,15],[15,23],[23,25],[25,27],[0,12],[12,14],[14,16],[16,24],[24,26],[26,28]].forEach(([a,b])=>{if(P[a].v>.5&&P[b].v>.5&&Math.random()<.7)zap(P[a],P[b],s*.6)})}
+function blasts(dt){
+  hands.forEach((h,i)=>{
+    const P=h.map(map),open=[8,12,16,20].every(t=>d(P[t],P[0])>d(P[t-2],P[0])*1.15);
+    if(!open){charge[i]=0;return}
+    const p=mix(P[0],P[9],.6),s=d(P[0],P[9]),was=charge[i];charge[i]+=dt;
+    if(was==0)tone(120,900,.8);
+    if(was<.8&&charge[i]>=.8){flash=1;tone(900,60,.6);navigator.vibrate?.(120)}
+    const firing=charge[i]>=.8,r=s*(firing?2.4+Math.random()*.6:.3+charge[i]);
+    const g=x.createRadialGradient(p.x,p.y,0,p.x,p.y,r);g.addColorStop(0,'#fff');g.addColorStop(.4,'#4fe3ff');g.addColorStop(1,'transparent');
+    x.fillStyle=g;x.beginPath();x.arc(p.x,p.y,r,0,7);x.fill();
+    if(firing){for(let n=0;n<10;n++){const a=n*.63+Math.random()*.3;zap(p,{x:p.x+Math.cos(a)*r*1.8,y:p.y+Math.sin(a)*r*1.8},s*.6)}if(charge[i]>1.7)charge[i]=.001}
+  });
+}
+let parts=[],last='';
 function gesture(h){
-  const up=[8,12,16,20].map(t=>d(h[t],h[0])>d(h[t-2],h[0])*1.15);
-  const n=up.filter(Boolean).length;
-  if(n>=4)return'Fire';
-  if(n===0)return'Lightning';
-  if(n===1&&up[0])return'Laser';
-  if(n===2&&up[0]&&up[1])return'Ice';
-  return'';
+  const up=[8,12,16,20].map(t=>d(h[t],h[0])>d(h[t-2],h[0])*1.15),n=up.filter(Boolean).length;
+  if(n==3)return'Fire';if(n==0)return'Lightning';if(n==1&&up[0])return'Laser';if(n==2&&up[0]&&up[1])return'Ice';return'';
 }
-function bolt(a,b){
-  x.beginPath();x.moveTo(a.x,a.y);
-  for(let i=1;i<=8;i++){
-    const k=i/8,j=i<8?28:0;
-    x.lineTo(a.x+(b.x-a.x)*k+(Math.random()-.5)*j,a.y+(b.y-a.y)*k+(Math.random()-.5)*j);
-  }
-  x.stroke();
-}
-function orb(p,r,col){
-  const g=x.createRadialGradient(p.x,p.y,0,p.x,p.y,r);
-  g.addColorStop(0,'#fff');g.addColorStop(.35,col);g.addColorStop(1,'transparent');
-  x.fillStyle=g;x.beginPath();x.arc(p.x,p.y,r,0,Math.PI*2);x.fill();
-}
-function spark(p,col,vy,shape){
-  if(parts.length>=MAX_PARTS)parts.shift();
-  parts.push({x:p.x+(Math.random()-.5)*40,y:p.y+(Math.random()-.5)*40,vx:(Math.random()-.5)*4,vy:vy+(Math.random()-.5)*3,l:1,col,shape});
-}
+function bolt(a,b){x.beginPath();x.moveTo(a.x,a.y);for(let i=1;i<=8;i++){const k=i/8,j=i<8?30:0;x.lineTo(a.x+(b.x-a.x)*k+(Math.random()-.5)*j,a.y+(b.y-a.y)*k+(Math.random()-.5)*j)}x.stroke()}
+function orb(p,r,col){const g=x.createRadialGradient(p.x,p.y,0,p.x,p.y,r);g.addColorStop(0,'#fff');g.addColorStop(.35,col);g.addColorStop(1,'transparent');x.fillStyle=g;x.beginPath();x.arc(p.x,p.y,r,0,7);x.fill()}
+function spark(p,col,vy,shape){parts.push({x:p.x+(Math.random()-.5)*40,y:p.y+(Math.random()-.5)*40,vx:(Math.random()-.5)*4,vy:vy+(Math.random()-.5)*3,l:1,col,shape})}
 
 function power(h){
-  const mirror=facing==='user';
-  const P=h.map(q=>({x:(mirror?1-q.x:q.x)*c.width,y:q.y*c.height}));
-  const g=gesture(h);
-  const size=Math.max(24,d(P[0],P[9])),palm=P[9],side=palm.x<c.width/2?1:-1;
+  const P=h.map(q=>({x:(1-(facing=='user'?q.x:1-q.x))*c.width,y:q.y*c.height}));
+  const g=gesture(h.map(q=>({x:q.x*c.width,y:q.y*c.height})));
+  const size=d(P[0],P[9]),palm=P[9],side=palm.x<c.width/2?1:-1;
   const by={x:palm.x+side*size*1.5,y:palm.y};
-
   x.save();x.globalCompositeOperation='lighter';x.lineWidth=3;x.strokeStyle='#7dff3a';
-  x.fillStyle='#7dff3a';
-  for(const p of P)x.fillRect(p.x-2,p.y-2,4,4);
-
-  if(g==='Fire'){orb(by,size*.9,'#ff7a00');for(let i=0;i<3;i++)spark(by,'#ffb02e',-5,0)}
-  if(g==='Lightning'){
-    x.strokeStyle='#b98cff';x.shadowColor='#b98cff';x.shadowBlur=20;
-    orb(by,size*.6,'#8a4bff');
-    for(let i=0;i<4;i++){const a=Math.random()*Math.PI*2;bolt(by,{x:by.x+Math.cos(a)*size*1.5,y:by.y+Math.sin(a)*size*1.5})}
-    bolt(palm,by);
-  }
-  if(g==='Laser'){
-    const t=P[8],b=P[5],k=12,end={x:t.x+(t.x-b.x)*k,y:t.y+(t.y-b.y)*k};
-    x.lineCap='round';x.shadowColor='#ff2e63';x.shadowBlur=25;
-    for(const [w,col] of [[14,'#ff2e63'],[4,'#fff']]){
-      x.lineWidth=w;x.strokeStyle=col;x.beginPath();x.moveTo(t.x,t.y);x.lineTo(end.x,end.y);x.stroke();
-    }
-    orb(t,size*.35,'#ff2e63');
-  }
-  if(g==='Ice'){orb(by,size*.8,'#3fd0ff');for(let i=0;i<2;i++)spark(by,'#bff1ff',2,1)}
-  x.restore();
-  return g;
+  P.forEach(p=>{x.fillStyle='#7dff3a';x.fillRect(p.x-2,p.y-2,4,4)});
+  if(g=='Fire'){orb(by,size*.9,'#ff7a00');for(let i=0;i<4;i++)spark(by,'#ffb02e',-5,0)}
+  if(g=='Lightning'){x.strokeStyle='#b98cff';x.shadowColor='#b98cff';x.shadowBlur=20;orb(by,size*.6,'#8a4bff');for(let i=0;i<5;i++){const a=Math.random()*7;bolt(by,{x:by.x+Math.cos(a)*size*1.5,y:by.y+Math.sin(a)*size*1.5})}bolt(palm,by)}
+  if(g=='Laser'){const t=P[8],b=P[5],k=12,end={x:t.x+(t.x-b.x)*k,y:t.y+(t.y-b.y)*k};x.lineCap='round';x.shadowColor='#ff2e63';x.shadowBlur=25;[[14,'#ff2e63'],[4,'#fff']].forEach(([w,col])=>{x.lineWidth=w;x.strokeStyle=col;x.beginPath();x.moveTo(t.x,t.y);x.lineTo(end.x,end.y);x.stroke()});orb(t,size*.35,'#ff2e63')}
+  if(g=='Ice'){orb(by,size*.8,'#3fd0ff');for(let i=0;i<3;i++)spark(by,'#bff1ff',2,1)}
+  x.restore();return g;
 }
-
+let prev=0;
 function loop(){
   requestAnimationFrame(loop);
-  if(v.readyState<2||switching)return;
-
-  if(ai&&v.currentTime!==seen){
-    seen=v.currentTime;
-    try{hands=ai.detectForVideo(v,performance.now()).landmarks||[]}catch{hands=[]}
-  }
-
+  const now=performance.now(),dt=Math.min(.1,(now-prev)/1000);prev=now;
+  if(v.readyState<2)return;
+  if(v.currentTime!=seen){seen=v.currentTime;const p=pose.detectForVideo(v,now).landmarks[0];body=p?p.map(map):null;hands=hand.detectForVideo(v,now).landmarks}
   x.save();
-  if(facing==='user'){x.translate(c.width,0);x.scale(-1,1)}
-  x.drawImage(v,0,0,c.width,c.height);
+  if(flash>0){x.translate((Math.random()-.5)*24*flash,(Math.random()-.5)*24*flash)}
+  x.save();if(facing=='user'){x.translate(c.width,0);x.scale(-1,1)}x.drawImage(v,0,0,c.width,c.height);x.restore();
+  if(body&&body[11].v>.5&&body[12].v>.5){
+    t0||=now;const t=(now-t0)/1000,next=t<3?'Scanning body':t<6?'Charging':t<9?'Suit assembling':'Armed. Palm blast, fist, one, two or three fingers';
+    if(next!=stage){stage=next;status(next);say(next);tone(200,600,.4)}
+    if(t<3){const y=(t/1.5%1)*c.height;x.fillStyle='rgba(125,255,58,.25)';x.fillRect(0,y-30,c.width,30);line([{x:0,y},{x:c.width,y}],'#7dff3a',4);x.fillStyle='#7dff3a';body.forEach(p=>{if(p.v>.5&&p.y<y)x.fillRect(p.x-3,p.y-3,6,6)})}
+    else if(t<6)electricity(body);
+    else{suit(body,Math.min(1,(t-6)/3));if(t<9)electricity(body);else{blasts(dt);
+      const found=hands.map(power).filter(Boolean),g=found[0]||'';
+      x.save();x.globalCompositeOperation='lighter';parts=parts.filter(p=>(p.l-=.04)>0);
+      parts.forEach(p=>{p.x+=p.vx;p.y+=p.vy;x.globalAlpha=p.l;x.fillStyle=p.col;const z=9*p.l+2;if(p.shape)x.fillRect(p.x,p.y,z/2,z);else{x.beginPath();x.arc(p.x,p.y,z,0,7);x.fill()}});x.restore();
+      if(g&&g!=last)say(g);last=g}}
+  }else if(!body)status('Step into view');
+  else status('Show both shoulders');
+  if(flash>0){x.fillStyle=`rgba(255,255,255,${flash*.5})`;x.fillRect(-20,-20,c.width+40,c.height+40);flash-=dt*3}
   x.restore();
-
-  if(!ai)return;
-
-  const found=hands.map(power).filter(Boolean);
-  const combo=found.join(' + ');
-
-  x.save();x.globalCompositeOperation='lighter';
-  parts=parts.filter(p=>(p.l-=.04)>0);
-  for(const p of parts){
-    p.x+=p.vx;p.y+=p.vy;
-    x.globalAlpha=p.l;x.fillStyle=p.col;
-    const s=9*p.l+2;
-    if(p.shape)x.fillRect(p.x,p.y,s/2,s);
-    else{x.beginPath();x.arc(p.x,p.y,s,0,Math.PI*2);x.fill()}
-  }
-  x.restore();
-
-  status(combo?combo+' activated':hands.length?'Try another gesture':'Show me your hand');
-
-  if(combo===pendingGesture)pendingFrames++;
-  else{pendingGesture=combo;pendingFrames=1}
-
-  if(combo&&pendingFrames>=5&&combo!==lastSpoken){
-    say(combo);
-    navigator.vibrate?.(40);
-    lastSpoken=combo;
-  }else if(!combo&&pendingFrames>=10){
-    lastSpoken='';
-  }
 }
 </script>
 </body></html>
